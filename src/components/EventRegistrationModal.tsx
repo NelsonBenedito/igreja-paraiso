@@ -16,6 +16,7 @@ import type {
 } from '@/lib/events/types';
 import { eventCardContent, formatEventDate } from '@/lib/events/display';
 import { selectableTicketId } from '@/lib/events/tickets';
+import { buildRegistrationParticipants } from '@/lib/events/participants';
 import { TermsField, type TermsFieldProps } from '@/components/TermsField';
 
 export { TermsField, type TermsFieldProps };
@@ -64,6 +65,8 @@ const EventRegistrationModal: React.FC<Props> = ({ event, onClose, onSuccess }) 
     const [quantity, setQuantity] = useState(1);
     const [holderNames, setHolderNames] = useState<string[]>([]);
     const [fieldValues, setFieldValues] = useState<Record<string, string>>({});
+    /** Respostas das outras pessoas (índice = pessoa; o 0 fica vazio, é `fieldValues`). */
+    const [extraFieldValues, setExtraFieldValues] = useState<Record<string, string>[]>([]);
     const [installmentCount, setInstallmentCount] = useState(1);
     const [checkoutResponse, setCheckoutResponse] = useState<EventCheckoutResponse | null>(null);
     const [paymentStatus, setPaymentStatus] = useState<OrderPaymentStatus>('PENDING');
@@ -133,6 +136,7 @@ const EventRegistrationModal: React.FC<Props> = ({ event, onClose, onSuccess }) 
         }
         setQuantity(q => Math.min(Math.max(q, minQuantity), maxQuantity));
         setFieldValues({});
+        setExtraFieldValues([]);
         setInstallmentCount(1);
     }, [selectedTicketId]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -290,37 +294,22 @@ const EventRegistrationModal: React.FC<Props> = ({ event, onClose, onSuccess }) 
         if (tickets.length > 0 && (!selectedTicket || selectedTicket.isSoldOut)) return;
         setErrorMessage(null);
 
-        const missing = customFields.find(f => {
-            if (!f.required) return false;
-            const val = fieldValues[f.fieldId]?.trim();
-            if (f.type === 'TERMS') {
-                return val !== 'true';
-            }
-            if (f.type === 'CHECKBOX') {
-                return val !== 'true';
-            }
-            return !val;
-        });
-
-        if (missing) {
-            if (missing.type === 'TERMS') {
-                setErrorMessage(`É necessário aceitar os termos: ${missing.label}`);
-            } else {
-                setErrorMessage(`Campo obrigatório: ${missing.label}`);
-            }
+        // Gratuito com várias pessoas: uma inscrição por pessoa, cada uma com
+        // o próprio nome e as próprias respostas.
+        const people = !isPaid && quantity > 1
+            ? Array.from({ length: quantity }, (_, i) => i === 0
+                ? { name: form.name, values: fieldValues }
+                : { name: holderNames[i] ?? '', values: extraFieldValues[i] ?? {} })
+            : [{ name: form.name, values: fieldValues }];
+        const built = buildRegistrationParticipants(customFields, people);
+        if (!built.ok) {
+            setErrorMessage(built.message);
             return;
         }
+        const apiFieldValues = built.participants[0].fieldValues;
 
         setStatus('loading');
         const { data: { user } } = await supabase.auth.getUser();
-        const apiFieldValues = customFields
-            .filter(f => {
-                const val = fieldValues[f.fieldId]?.trim();
-                if (!val) return false;
-                if (f.type === 'TERMS' && val !== 'true') return false;
-                return true;
-            })
-            .map(f => ({ fieldId: f.fieldId, value: fieldValues[f.fieldId].trim() }));
 
         if (isPaid && selectedTicketId) {
             const cpf = validateCpf(form.cpf);
@@ -340,7 +329,7 @@ const EventRegistrationModal: React.FC<Props> = ({ event, onClose, onSuccess }) 
                 lines: [{
                     ticketTypeId: selectedTicketId,
                     quantity,
-                    holderNames: holderNames.map(n => n.trim()).filter(Boolean),
+                    holderNames: holderNames.map(n => n.trim()), // sem filtrar: índice = ingresso
                 }],
                 billingType: form.billingType,
                 ...(form.billingType === 'CREDIT_CARD' && finalTotalCents > 0 ? { installmentCount } : {}),
@@ -372,7 +361,9 @@ const EventRegistrationModal: React.FC<Props> = ({ event, onClose, onSuccess }) 
                 message: form.message.trim() || null,
                 userId: user?.id ?? null,
                 ticketTypeId: selectedTicketId,
-                ...(apiFieldValues.length > 0 ? { fieldValues: apiFieldValues } : {}),
+                ...(built.participants.length > 1
+                    ? { participants: built.participants }
+                    : apiFieldValues.length > 0 ? { fieldValues: apiFieldValues } : {}),
             });
 
             if (result.ok) {
@@ -401,6 +392,9 @@ const EventRegistrationModal: React.FC<Props> = ({ event, onClose, onSuccess }) 
     const registerAnother = () => {
         setForm(f => ({ ...f, name: '', phone: '', message: '' }));
         setFieldValues({});
+        setExtraFieldValues([]);
+        setHolderNames([]);
+        setQuantity(minQuantity);
         setCommunityLink(null);
         void refetchTickets();
     };
@@ -430,9 +424,16 @@ const EventRegistrationModal: React.FC<Props> = ({ event, onClose, onSuccess }) 
     const pix = checkoutResponse?.pix;
     const hasPixData = !!(pix?.payload || pix?.encodedImage);
 
-    const renderCustomField = (field: PublicTicketFieldDto) => {
-        const value = fieldValues[field.fieldId] ?? '';
-        const set = (v: string) => setFieldValues(prev => ({ ...prev, [field.fieldId]: v }));
+    /** `person` = índice da pessoa no grupo; 0 é quem preenche. */
+    const renderCustomField = (field: PublicTicketFieldDto, person = 0) => {
+        const value = (person === 0 ? fieldValues : extraFieldValues[person] ?? {})[field.fieldId] ?? '';
+        const set = (v: string) => person === 0
+            ? setFieldValues(prev => ({ ...prev, [field.fieldId]: v }))
+            : setExtraFieldValues(prev => {
+                const next = [...prev];
+                next[person] = { ...(next[person] ?? {}), [field.fieldId]: v };
+                return next;
+            });
         const base = 'w-full px-4 py-3.5 bg-paper-soft border border-hairline rounded-md text-sm text-ink placeholder:text-ink-muted focus:outline-none focus:border-ink transition-colors';
 
         if (field.type === 'TERMS') {
@@ -847,8 +848,8 @@ const EventRegistrationModal: React.FC<Props> = ({ event, onClose, onSuccess }) 
                                             />
                                         </div>
 
-                                        {/* Nome de cada participante */}
-                                        {quantity > 1 && (
+                                        {/* Nome de cada participante (pago: um pedido, vários ingressos) */}
+                                        {isPaid && quantity > 1 && (
                                             <div className="space-y-2">
                                                 <label className="text-xs font-medium text-ink-muted uppercase tracking-[0.16em]">
                                                     Nome dos participantes
@@ -878,9 +879,41 @@ const EventRegistrationModal: React.FC<Props> = ({ event, onClose, onSuccess }) 
                                         {/* Campos personalizados do ingresso */}
                                         {customFields.length > 0 && (
                                             <div className="space-y-4 pt-2">
-                                                {customFields.map(renderCustomField)}
+                                                {!isPaid && quantity > 1 && (
+                                                    <p className="text-xs font-medium text-ink uppercase tracking-[0.16em]">
+                                                        Pessoa 1 (você)
+                                                    </p>
+                                                )}
+                                                {customFields.map(f => renderCustomField(f))}
                                             </div>
                                         )}
+
+                                        {/* Gratuito com várias pessoas: nome e perguntas de cada uma */}
+                                        {!isPaid && quantity > 1 && Array.from({ length: quantity - 1 }, (_, k) => k + 1).map(i => (
+                                            <div key={i} className="space-y-4 pt-4 border-t border-hairline">
+                                                <p className="text-xs font-medium text-ink uppercase tracking-[0.16em]">
+                                                    Pessoa {i + 1}
+                                                </p>
+                                                <div className="relative">
+                                                    <Users className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-ink-muted" />
+                                                    <input
+                                                        type="text"
+                                                        required
+                                                        placeholder="Nome completo"
+                                                        value={holderNames[i] ?? ''}
+                                                        onChange={(e) => setHolderNames(prev => {
+                                                            const next = [...prev];
+                                                            next[i] = e.target.value;
+                                                            return next;
+                                                        })}
+                                                        className={inputClass}
+                                                    />
+                                                </div>
+                                                {customFields
+                                                    .filter(f => f.type !== 'TERMS')
+                                                    .map(f => renderCustomField(f, i))}
+                                            </div>
+                                        ))}
 
                                         <AnimatePresence>
                                             {isPaid && (
