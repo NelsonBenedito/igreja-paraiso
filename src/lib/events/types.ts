@@ -91,6 +91,12 @@ export interface EventRegistrationRequest {
   ticketTypeId?: string | null;
   /** Ignorado pela API se `ticketTypeId` for omitido. */
   fieldValues?: EventFieldValue[];
+  /**
+   * Várias pessoas no mesmo envio: a API cria uma inscrição por pessoa, com o
+   * e-mail/telefone de contato e as respostas de cada uma (`name` e
+   * `fieldValues` do topo são ignorados).
+   */
+  participants?: Array<{ name: string; fieldValues?: EventFieldValue[] }>;
 }
 
 export interface EventRegistrationDto {
